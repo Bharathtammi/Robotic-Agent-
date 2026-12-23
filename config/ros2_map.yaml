@@ -1,0 +1,13 @@
+# Named locations for the TurtleBot3 world (turtlebot3_world) in Gazebo.
+# Coordinates are in the map frame, meters. Adjust after loading your map in RViz
+# (use "Publish Point" to read coordinates).
+frame_id: map
+bounds: [-2.2, -2.2, 2.2, 2.2]   # x0, y0, x1, y1
+locations:
+  dock:      {x: -2.0, y: -0.5, theta: 0.0}
+  north:     {x: 1.8,  y: 0.0}
+  south:     {x: -1.8, y: 0.5}
+  east:      {x: 0.5,  y: -1.8}
+  west:      {x: 0.5,  y: 1.8}
+restricted_zones:
+  center_pillars: [-0.6, -0.6, 0.6, 0.6]

@@ -1,0 +1,20 @@
+[project]
+name = "robot-agent"
+version = "0.1.0"
+description = "LLM agent that operates a mobile robot through typed tool interfaces, with an evaluation harness for simulation and ROS2."
+requires-python = ">=3.10"
+dependencies = ["anthropic>=2.25", "pyyaml>=6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["robot_agent"]
