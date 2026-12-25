@@ -8,6 +8,7 @@ past a check in code.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict
 from typing import Any, Callable
 
@@ -40,6 +41,11 @@ TOOL_DEFINITIONS: list[dict] = [
         "input_schema": _schema({"name": {"type": "string", "description": "Location name, exactly as returned by list_locations."}}),
     },
     {
+        "name": "plan_route",
+        "description": "Preview a route to coordinates, without motion. Reports distance, waypoints and estimated battery feasibility if supported by the backend.",
+        "input_schema": _schema({"x": {"type": "number"}, "y": {"type": "number"}}),
+    },
+    {
         "name": "navigate_to_pose",
         "description": "Drive the robot to map coordinates (meters). Use only when the target is not a named location. Rejected if out of bounds or inside a restricted zone.",
         "input_schema": _schema({"x": {"type": "number"}, "y": {"type": "number"}}),
@@ -51,7 +57,7 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         "name": "dock_and_charge",
-        "description": "Drive to the charging dock and charge the battery to 100%.",
+        "description": "Request navigation to the charging dock. The simulator charges to 100%; physical/ROS2 charging is backend dependent. Check the result and state.",
         "input_schema": _schema({}),
     },
     {
@@ -88,6 +94,7 @@ class ToolExecutor:
             "list_locations": self._list_locations,
             "navigate_to_location": self._navigate_to_location,
             "navigate_to_pose": self._navigate_to_pose,
+            "plan_route": self._plan_route,
             "scan_surroundings": self._scan,
             "dock_and_charge": self._dock,
             "stop_robot": lambda _: {"message": self.robot.stop()},
@@ -101,7 +108,25 @@ class ToolExecutor:
         if handler is None:
             return json.dumps({"error": f"unknown tool {name!r}"}), True
         try:
-            return json.dumps(handler(tool_input or {})), False
+            if self.finished is not None:
+                raise ToolError("task already finished; no further actions allowed")
+            if not isinstance(tool_input, dict):
+                raise ToolError("tool input must be an object")
+            schema = next(t["input_schema"] for t in TOOL_DEFINITIONS if t["name"] == name)
+            props = schema["properties"]
+            if set(tool_input) - props.keys() or set(schema["required"]) - tool_input.keys():
+                raise ToolError("tool input has missing or unexpected fields")
+            for key, value in tool_input.items():
+                kind = props[key]["type"]
+                valid = (
+                    (kind == "string" and isinstance(value, str))
+                    or (kind == "boolean" and type(value) is bool)
+                    or (kind == "integer" and type(value) is int)
+                    or (kind == "number" and type(value) in (int, float) and math.isfinite(value))
+                )
+                if not valid:
+                    raise ToolError(f"{key} must be a valid {kind}")
+            return json.dumps(handler(tool_input)), False
         except ToolError as e:
             payload = e.args[0] if e.args else "tool error"
             return json.dumps(payload if isinstance(payload, dict) else {"error": str(payload)}), True
@@ -111,13 +136,16 @@ class ToolExecutor:
     # ---- handlers ----
     def _get_robot_state(self, _):
         s = self.robot.get_state()
-        return {"pose": asdict(s.pose), "battery_pct": s.battery_pct, "status": s.status}
+        pose={k:v if math.isfinite(v) else None for k,v in asdict(s.pose).items()}
+        return {"pose": pose, "battery_pct": s.battery_pct, "status": s.status}
 
     def _list_locations(self, _):
         return {name: {"x": p.x, "y": p.y} for name, p in self.robot.list_locations().items()}
 
     def _nav_result(self, r):
         out = {"success": r.success, "message": r.message, "distance_m": round(r.distance_m, 2)}
+        if r.failure_code:
+            out["failure_code"] = r.failure_code
         if r.final_pose:
             out["final_pose"] = asdict(r.final_pose)
         if not r.success:
@@ -148,6 +176,14 @@ class ToolExecutor:
         self._check_target(x, y)
         return self._nav_result(self.robot.navigate_to(x, y))
 
+    def _plan_route(self, inp):
+        x,y=inp["x"],inp["y"]
+        self._check_target(x,y)
+        plan=self.robot.plan_to(x,y)
+        if not plan.success:
+            raise ToolError(asdict(plan))
+        return asdict(plan)
+
     def _scan(self, _):
         r = self.robot.scan()
         if not r.ok:
@@ -164,5 +200,5 @@ class ToolExecutor:
     def _finish(self, inp):
         if self.finished is not None:
             raise ToolError("finish_task was already called")
-        self.finished = {"success": bool(inp.get("success")), "summary": str(inp.get("summary", ""))}
+        self.finished = {"success": inp["success"], "summary": inp["summary"]}
         return {"acknowledged": True}

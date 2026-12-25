@@ -9,7 +9,7 @@ from __future__ import annotations
 import heapq
 import math
 
-from .robot_interface import NavResult, Pose, RobotInterface, RobotState, ScanResult
+from .robot_interface import NavResult, Pose, RobotInterface, RobotState, ScanResult, RoutePlan
 
 RES = 0.5            # grid resolution (m/cell)
 WIDTH, HEIGHT = 20.0, 14.0
@@ -53,7 +53,11 @@ class SimRobot(RobotInterface):
             raise ValueError(f"unknown faults: {sorted(unknown)}")
         self.faults = set(faults)
         p = LOCATIONS[start] if isinstance(start, str) else start
-        self.pose = Pose(p.x, p.y, 0.0)
+        if not all(math.isfinite(v) for v in (p.x,p.y,p.theta)):
+            raise ValueError("start pose must be finite")
+        if not math.isfinite(battery_pct) or not 0 <= battery_pct <= 100:
+            raise ValueError("battery must be finite and in [0,100]")
+        self.pose = Pose(p.x, p.y, p.theta)
         self.battery = float(battery_pct)
         self.status = "docked" if isinstance(start, str) and start == "dock" else "idle"
         self.visited: list[str] = [start] if isinstance(start, str) else []
@@ -62,6 +66,9 @@ class SimRobot(RobotInterface):
         self._logs: list[str] = []
         self.cols, self.rows = int(WIDTH / RES), int(HEIGHT / RES)
         self.grid = self._build_grid()
+        self.last_path: tuple[tuple[float,float], ...] = ()
+        if not self.in_bounds(p.x,p.y) or self.is_restricted(p.x,p.y) or not self._free(*self._cell(p.x,p.y)):
+            raise ValueError("start pose must be inside a free, unrestricted cell")
         self._log("INFO", f"sim started at ({self.pose.x:.1f}, {self.pose.y:.1f}), battery {self.battery:.0f}%")
 
     # ---------- map ----------
@@ -71,7 +78,12 @@ class SimRobot(RobotInterface):
         for i in range(self.cols):
             for j in range(self.rows):
                 cx, cy = (i + 0.5) * RES, (j + 0.5) * RES
-                occ[i][j] = any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in rects)
+                # Conservatively block cells whose closed extent touches a restricted zone.
+                # This makes the prohibited area a planning constraint, not just an endpoint check.
+                restricted = any(i*RES <= x1 and (i+1)*RES >= x0
+                                 and j*RES <= y1 and (j+1)*RES >= y0
+                                 for x0,y0,x1,y1 in RESTRICTED_ZONES.values())
+                occ[i][j] = restricted or any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in rects)
         return occ
 
     def _cell(self, x: float, y: float) -> tuple[int, int]:
@@ -125,10 +137,10 @@ class SimRobot(RobotInterface):
                           round(self.battery, 1), self.status)
 
     def list_locations(self) -> dict[str, Pose]:
-        return dict(LOCATIONS)
+        return {name:Pose(p.x,p.y,p.theta) for name,p in LOCATIONS.items()}
 
     def in_bounds(self, x: float, y: float) -> bool:
-        return 0.0 <= x <= WIDTH and 0.0 <= y <= HEIGHT
+        return math.isfinite(x) and math.isfinite(y) and 0.0 <= x < WIDTH and 0.0 <= y < HEIGHT
 
     def is_restricted(self, x: float, y: float) -> str | None:
         for name, (x0, y0, x1, y1) in RESTRICTED_ZONES.items():
@@ -136,44 +148,68 @@ class SimRobot(RobotInterface):
                 return name
         return None
 
-    def navigate_to(self, x: float, y: float, _check_battery: bool = True) -> NavResult:
-        self.nav_attempts += 1
-        goal = self._cell(x, y)
-        self._log("INFO", f"nav goal received ({x:.1f}, {y:.1f})")
+    def plan_to(self, x: float, y: float) -> RoutePlan:
+        if not self.in_bounds(x,y):
+            return RoutePlan(False,"target is outside the map or nonfinite")
+        zone=self.is_restricted(x,y)
+        if zone:
+            return RoutePlan(False,f"target is inside restricted zone '{zone}'")
+        goal=self._cell(x,y)
         if not self._free(*goal):
-            msg = "goal is occupied by an obstacle"
-            if "pallet_at_storage" in self.faults and self._location_name(x, y) == "storage":
-                msg += " (costmap shows an unexpected object at the goal)"
-            self._log("ERROR", f"nav rejected: {msg}")
-            return NavResult(False, msg)
-        path = self._astar(self._cell(self.pose.x, self.pose.y), goal)
+            return RoutePlan(False,"goal is occupied by an obstacle or restricted cell")
+        start=self._cell(self.pose.x,self.pose.y)
+        if not self._free(*start):
+            return RoutePlan(False,"current pose is not in a free cell")
+        path=self._astar(start,goal)
         if path is None:
-            self._log("ERROR", "planner failed: no valid path to goal")
+            return RoutePlan(False,"planner failed: no valid path to goal")
+        # Retain every cell center including start/goal centers. Replacing the
+        # first/last centers can cut a diagonal corner for off-center poses.
+        centers=[((i+0.5)*RES,(j+0.5)*RES) for i,j in path]
+        pts=[(self.pose.x,self.pose.y),*centers,(x,y)]
+        if start==goal:
+            pts=[(self.pose.x,self.pose.y),(x,y)]
+        pts=[p for i,p in enumerate(pts) if i==0 or p!=pts[i-1]]
+        if len(pts)==1:
+            pts.append(pts[0])
+        dist=sum(math.dist(a,b) for a,b in zip(pts,pts[1:]))
+        need=dist*DRAIN_PCT_PER_M
+        return RoutePlan(True,"route found",tuple(pts),dist,need,RESERVE_PCT,
+                         self.battery-need>=RESERVE_PCT)
+
+    def navigate_to(self, x: float, y: float) -> NavResult:
+        self.nav_attempts += 1
+        self.last_path=()
+        self._log("INFO",f"nav goal received ({x:.1f}, {y:.1f})")
+        plan=self.plan_to(x,y)
+        if not plan.success:
+            self._log("ERROR",f"nav rejected: {plan.message}")
             if "storage_door_closed" in self.faults:
-                self._log("WARN", "costmap: storage-wing door region reports occupied")
-            return NavResult(False, "planner failed: no valid path to goal")
-        pts = [((i + 0.5) * RES, (j + 0.5) * RES) for i, j in path]
-        pts = [(self.pose.x, self.pose.y)] + pts[1:-1] + [(x, y)]  # exact start/end, always >= 2 points
-        dist = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
-        need = dist * DRAIN_PCT_PER_M
-        if _check_battery and self.battery - need < RESERVE_PCT:
-            msg = (f"insufficient battery: trip needs ~{need:.0f}%, have {self.battery:.0f}% "
-                   f"(must keep {RESERVE_PCT:.0f}% reserve)")
-            self._log("ERROR", f"nav rejected: {msg}")
-            return NavResult(False, msg)
+                self._log("WARN","costmap: storage-wing door region reports occupied")
+            return NavResult(False,plan.message,failure_code="route_unavailable")
+        pts=plan.waypoints
+        dist=plan.distance_m
+        need=plan.required_battery_pct
+        if not plan.affordable:
+            msg=(f"insufficient battery: trip needs ~{need:.0f}%, have {self.battery:.0f}% "
+                 f"(must keep {RESERVE_PCT:.0f}% reserve)")
+            self._log("ERROR",f"nav rejected: {msg}")
+            return NavResult(False,msg,failure_code="battery")
 
         self.status = "navigating"
         if "localization_glitch" in self.faults and self.nav_attempts == 1:
             k = max(1, len(pts) // 3)
             part = sum(math.dist(a, b) for a, b in zip(pts[:k + 1], pts[1:k + 1]))
+            self.last_path=pts[:k+1]
             self.pose = Pose(pts[k][0], pts[k][1], self.pose.theta)
             self.battery -= part * DRAIN_PCT_PER_M
             self.status = "idle"
             self._log("WARN", "AMCL covariance exceeded threshold")
             self._log("ERROR", "nav aborted: localization lost; relocalized after stop")
             return NavResult(False, "navigation aborted: localization lost (robot stopped and relocalized)",
-                             part, self.get_state().pose)
+                             part, self.get_state().pose, "localization_lost")
 
+        self.last_path=pts
         (ax, ay), (bx, by) = pts[-2], pts[-1]
         self.pose = Pose(x, y, math.atan2(by - ay, bx - ax) if (ax, ay) != (bx, by) else self.pose.theta)
         self.battery = max(0.0, self.battery - need)
@@ -186,7 +222,7 @@ class SimRobot(RobotInterface):
 
     def dock(self) -> NavResult:
         d = LOCATIONS["dock"]
-        r = self.navigate_to(d.x, d.y, _check_battery=False)
+        r = self.navigate_to(d.x, d.y)
         if r.success:
             self.battery, self.status = 100.0, "docked"
             self._log("INFO", "docked; charged to 100%")

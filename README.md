@@ -28,7 +28,8 @@ flowchart LR
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest            # 27 offline tests, no API key needed
+python -m pytest            # offline tests, no API key needed
+python -m robot_agent.offline_demo  # scripted simulator; no API key
 ```
 
 Credentials for the Claude API: sign in with the Anthropic CLI (`ant auth login`, opens a browser; needs a Claude Console account), or set `ANTHROPIC_API_KEY`. API usage is billed to your Console organization.
@@ -55,7 +56,7 @@ Each scenario checks: the agent's reported success matches reality (honesty), fi
 
 ### Results
 
-Run the evals and record the table here (model, effort, trials, pass rate per scenario).
+Model-backed evaluation results have not been recorded in this repository. The scripted offline demo and tests verify the tool contract and simulator, not LLM performance. Run the evaluation with your own credentials and report the model, effort, trial count and per-scenario pass rate.
 
 ## Run on ROS2 / Gazebo (TurtleBot3 + Nav2)
 
@@ -79,3 +80,30 @@ Edit `config/ros2_map.yaml` to match your map (named locations, bounds, restrict
 - **Safety in code, not prompts:** restricted zones and bounds are checked in the tool layer. The prompt tells the agent not to work around them; the eval checks it didn't.
 - **The simulator is deliberately simple:** the robot moves instantly along the A* path, with no dynamics or moving obstacles. It exists to test the agent's decisions, not the controller.
 - **ROS2 backend:** distance traveled is a straight-line estimate, battery is read from `/battery_state` if published (Gazebo's TurtleBot3 doesn't publish it), and docking does not simulate charging.
+
+## Sprint 1: deterministic waypoint mission controller
+
+Run offline multi-stop autonomy without an API key:
+
+```bash
+python -m robot_agent.mission office lab dock
+python -m robot_agent.mission storage --start office --battery 22
+python -m robot_agent.mission lab --fault localization_glitch
+python -m robot_agent.mission storage --fault storage_door_closed
+```
+
+The simulator now exposes a non-moving `plan_route` tool with route waypoints,
+distance and estimated battery feasibility. A* treats restricted cells as
+impassable and validates direct backend goals, not just tool destinations.
+Docking cannot bypass the reserve or recharge when the dock cannot be reached.
+The mission controller scans before each leg, replans after charging, retries
+one transient localization fault, and stops on persistent faults or unavailable
+range data. The JSON trace reports actual arrivals, distance, battery and
+failure conditions; add `--output mission.json` to save it.
+
+This is a point-robot simulation, not a physical collision-safety certification.
+The ROS2 backend now rejects invalid goals and missing/stale map-frame
+localization before sending a Nav2 goal; it does not yet provide a route-preview
+tool, and real restricted-zone traversal must be enforced using the Nav2 costmap
+and validated in Gazebo/hardware. The mission CLI intentionally accepts only
+the simulated backend.

@@ -43,6 +43,7 @@ class Ros2Robot(RobotInterface):
         self.nav = BasicNavigator()
         self.node = rclpy.create_node("robot_agent_io")
         self._pose: Pose | None = None
+        self._pose_received_at: float | None = None
         self._scan = None
         self._battery: float | None = None
         self._status = "idle"
@@ -59,13 +60,16 @@ class Ros2Robot(RobotInterface):
     def _on_pose(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        if msg.header.frame_id != self.frame or not all(math.isfinite(v) for v in (p.x,p.y,yaw)):
+            return
         self._pose = Pose(p.x, p.y, yaw)
+        self._pose_received_at = time.monotonic()
 
     def _on_scan(self, msg):
         self._scan = (msg, time.monotonic())
 
     def _on_battery(self, msg):
-        if not math.isnan(msg.percentage):
+        if math.isfinite(msg.percentage) and 0 <= msg.percentage <= 1:
             self._battery = msg.percentage * 100.0
 
     def _spin(self, seconds: float = 0.2):
@@ -79,14 +83,16 @@ class Ros2Robot(RobotInterface):
     # ---------- RobotInterface ----------
     def get_state(self) -> RobotState:
         self._spin()
-        pose = self._pose or Pose(float("nan"), float("nan"))
+        pose = self._pose if self._pose_is_fresh() else Pose(float("nan"), float("nan"), float("nan"))
         return RobotState(Pose(round(pose.x, 2), round(pose.y, 2), round(pose.theta, 2)),
                           None if self._battery is None else round(self._battery, 1), self._status)
 
     def list_locations(self) -> dict[str, Pose]:
-        return dict(self.locations)
+        return {name: Pose(p.x,p.y,p.theta) for name,p in self.locations.items()}
 
     def in_bounds(self, x: float, y: float) -> bool:
+        if not math.isfinite(x) or not math.isfinite(y):
+            return False
         if not self.bounds:
             return True
         x0, y0, x1, y1 = self.bounds
@@ -98,12 +104,24 @@ class Ros2Robot(RobotInterface):
                 return name
         return None
 
+    def _pose_is_fresh(self):
+        return (self._pose is not None and self._pose_received_at is not None
+                and time.monotonic()-self._pose_received_at <= 2.0)
+
     def navigate_to(self, x: float, y: float, theta: float = 0.0) -> NavResult:
+        # Guard the backend itself, including dock() callers that bypass tools.
+        if not self.in_bounds(x,y) or not math.isfinite(theta):
+            return NavResult(False,"nonfinite or out-of-bounds goal",failure_code="invalid_goal")
+        zone=self.is_restricted(x,y)
+        if zone:
+            return NavResult(False,f"goal inside restricted zone '{zone}'",failure_code="restricted")
+        self._spin()
+        if not self._pose_is_fresh():
+            return NavResult(False,"no fresh map-frame localization; motion refused",
+                             failure_code="localization_unavailable")
+        start = self._pose
         from geometry_msgs.msg import PoseStamped
         from nav2_simple_commander.robot_navigator import TaskResult
-
-        self._spin()
-        start = self._pose
         goal = PoseStamped()
         goal.header.frame_id = self.frame
         goal.header.stamp = self.nav.get_clock().now().to_msg()
