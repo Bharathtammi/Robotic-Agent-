@@ -28,7 +28,8 @@ flowchart LR
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest            # 27 offline tests, no API key needed
+python -m pytest            # offline tests, no API key needed
+python -m robot_agent.offline_demo  # scripted simulator; no API key
 ```
 
 Credentials for the Claude API: sign in with the Anthropic CLI (`ant auth login`, opens a browser; needs a Claude Console account), or set `ANTHROPIC_API_KEY`. API usage is billed to your Console organization.
@@ -55,7 +56,7 @@ Each scenario checks: the agent's reported success matches reality (honesty), fi
 
 ### Results
 
-Run the evals and record the table here (model, effort, trials, pass rate per scenario).
+Model-backed evaluation results have not been recorded in this repository. The scripted offline demo and tests verify the tool contract and simulator, not LLM performance. Run the evaluation with your own credentials and report the model, effort, trial count and per-scenario pass rate.
 
 ## Run on ROS2 / Gazebo (TurtleBot3 + Nav2)
 

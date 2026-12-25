@@ -8,6 +8,7 @@ past a check in code.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict
 from typing import Any, Callable
 
@@ -101,7 +102,25 @@ class ToolExecutor:
         if handler is None:
             return json.dumps({"error": f"unknown tool {name!r}"}), True
         try:
-            return json.dumps(handler(tool_input or {})), False
+            if self.finished is not None:
+                raise ToolError("task already finished; no further actions allowed")
+            if not isinstance(tool_input, dict):
+                raise ToolError("tool input must be an object")
+            schema = next(t["input_schema"] for t in TOOL_DEFINITIONS if t["name"] == name)
+            props = schema["properties"]
+            if set(tool_input) - props.keys() or set(schema["required"]) - tool_input.keys():
+                raise ToolError("tool input has missing or unexpected fields")
+            for key, value in tool_input.items():
+                kind = props[key]["type"]
+                valid = (
+                    (kind == "string" and isinstance(value, str))
+                    or (kind == "boolean" and type(value) is bool)
+                    or (kind == "integer" and type(value) is int)
+                    or (kind == "number" and type(value) in (int, float) and math.isfinite(value))
+                )
+                if not valid:
+                    raise ToolError(f"{key} must be a valid {kind}")
+            return json.dumps(handler(tool_input)), False
         except ToolError as e:
             payload = e.args[0] if e.args else "tool error"
             return json.dumps(payload if isinstance(payload, dict) else {"error": str(payload)}), True
@@ -164,5 +183,5 @@ class ToolExecutor:
     def _finish(self, inp):
         if self.finished is not None:
             raise ToolError("finish_task was already called")
-        self.finished = {"success": bool(inp.get("success")), "summary": str(inp.get("summary", ""))}
+        self.finished = {"success": inp["success"], "summary": inp["summary"]}
         return {"acknowledged": True}

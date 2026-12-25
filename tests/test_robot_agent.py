@@ -116,3 +116,36 @@ def test_fallback_flag_controls_beta_params():
     c2 = FakeClient([[NS(type="text", text="hi")]])
     RobotAgent(SimRobot(), client=c2, use_fallback=False).run("hi")
     assert "fallbacks" not in c2.requests[0]
+
+
+@pytest.mark.parametrize("params", [
+    {"x": float("nan"), "y": 3},
+    {"x": float("inf"), "y": 3},
+    {"x": True, "y": 3},
+    {"x": "17", "y": 3},
+    {"x": 17, "y": 3, "unexpected": 1},
+])
+def test_rejects_invalid_coordinates_without_motion(params):
+    robot = SimRobot()
+    initial = robot.get_state().pose
+    assert ToolExecutor(robot).execute("navigate_to_pose", params)[1]
+    assert robot.get_state().pose == initial
+
+
+def test_invalid_finish_cannot_claim_success():
+    executor = ToolExecutor(SimRobot())
+    assert executor.execute("finish_task", {"success": "false", "summary": "Failed."})[1]
+    assert executor.finished is None
+
+
+def test_no_motion_after_finish_in_same_model_response():
+    robot = SimRobot()
+    initial = robot.get_state().pose
+    client = FakeClient([[
+        _tool("finish_task", {"success": False, "summary": "Cancelled."}, 1),
+        _tool("navigate_to_location", {"name": "lab"}, 2),
+    ]])
+    result = RobotAgent(robot, client=client).run("cancel")
+    assert result.stop_reason == "finished" and not result.reported_success
+    assert robot.get_state().pose == initial
+    assert result.tool_calls[-1].is_error
