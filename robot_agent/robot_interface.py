@@ -30,6 +30,19 @@ class NavResult:
     message: str
     distance_m: float = 0.0
     final_pose: Pose | None = None
+    failure_code: str | None = None
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    """Non-moving route preview. Battery estimates use the backend's model."""
+    success: bool
+    message: str
+    waypoints: tuple[tuple[float, float], ...] = ()
+    distance_m: float = 0.0
+    required_battery_pct: float | None = None
+    reserve_pct: float | None = None
+    affordable: bool | None = None
 
 
 @dataclass
@@ -63,6 +76,10 @@ class RobotInterface(ABC):
 
     @abstractmethod
     def recent_logs(self, limit: int) -> list[str]: ...
+
+    def plan_to(self, x: float, y: float) -> RoutePlan:
+        """Optional read-only route preview; unsupported backends fail closed."""
+        return RoutePlan(False, "route preview is not supported by this backend")
 
     def is_restricted(self, x: float, y: float) -> str | None:
         """Return the name of a restricted zone containing (x, y), or None."""
